@@ -4,8 +4,10 @@
 #include <Windows.h>
 #include <QTimer>
 #include <QScreen>
+#include <QThread>
+#include <QKeyEvent>
 
-// 静态辅助函数：字符转扫描码 (Set 1)
+
 static int keyToScanCode(char key)
 {
     switch (key) {
@@ -28,32 +30,51 @@ KeySimulator::KeySimulator(QWidget *parent)
 
     QScreen *screen = QGuiApplication::primaryScreen();
     QRect screenRect = screen->availableGeometry();
-    // 2. 计算坐标    // x = 屏幕宽度 - 窗口宽度 - 边距
-    // y = 屏幕高度 - 窗口高度 - 边距
     int margin = 20;
-    // 距离边缘 20 像素，可自行调整
     int x = screenRect.width() - this->width() - margin;
     int y = screenRect.height() - this->height() - margin;
-    // 3. 移动窗口
     this->move(x, y);
 
-    // --- 关键修改 1: 窗口置顶，且无边框 (看起来更像辅助工具) ---
+    // --- 1: 窗口置顶，且无边框 (看起来更像辅助工具) ---
     this->setWindowFlags(Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint | Qt::Tool);
-    // --- 关键修改 2: 这一步至关重要，防止点击抢走焦点 ---
-    // 获取当前原生窗口句柄
+
     HWND hwnd = (HWND)this->winId();
-    // 获取当前扩展样式
     LONG exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-    // 追加 WS_EX_NOACTIVATE (不激活) 和 WS_EX_APPWINDOW
-    // WS_EX_NOACTIVATE = 0x08000000L
     SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_NOACTIVATE);
 
-    // 连接切换信号
-    connect(ui->inputType_combo, SIGNAL(currentIndexChanged(int)),
-            this, SLOT(on_inputType_combo_currentIndexChanged(int)));
+    initInterception();
+
+    m_inputThread = new InputThread(this);
+    m_inputThread->start();
+
+    m_mouseRepeatTimer = new QTimer(this);
+    m_mouseRepeatTimer->setInterval(10);
+
+
+    connect(m_mouseRepeatTimer, &QTimer::timeout, this, [this]() {
+        // 从线程读取状态
+        int dx = m_inputThread->moveX;
+        int dy = m_inputThread->moveY;
+
+        // 1. 处理移动
+        if (dx != 0 || dy != 0) {
+            // 可以在这里乘一个倍率 speed
+            int speed = 4;
+            simulate_mouse_move_rel(dx * speed, dy * speed);
+        }
+
+        // 2. 处理点击 (读取原子变量后立即重置，防止连续点击)
+        if (m_inputThread->isLeftClick.fetchAndStoreOrdered(0)) {
+            simulate_left_mouse_click();
+        }
+        if (m_inputThread->isRightClick.fetchAndStoreOrdered(0)) {
+            simulate_right_mouse_click();
+        }
+    });
+
+    m_mouseRepeatTimer->start(); // 始终运行，因为它消耗极低，只在有输入时才发指令
 
     // 2. 绑定按键事件
-    // 注意：我们不需要在切换模式时重新 connect，因为 simulateKeyDown 内部会判断当前模式
     for (int i = 0; i < 26; ++i) {
         char keyChar = 'A' + i;
         QString btnName = QString("btn_%1").arg(QChar(keyChar));
@@ -61,7 +82,6 @@ KeySimulator::KeySimulator(QWidget *parent)
 
         if (btn) {
             int scan = keyToScanCode(keyChar);
-            // Lambda 捕获 scan code，按键时直接调用统一接口
             connect(btn, &QPushButton::pressed, this, [this, scan]() {
                 simulateKeyDown(scan);
             });
@@ -71,111 +91,76 @@ KeySimulator::KeySimulator(QWidget *parent)
         }
     }
 
-    // 3. 触发一次默认初始化 (根据当前 ComboBox 选中的项)
-    on_inputType_combo_currentIndexChanged(ui->inputType_combo->currentIndex());
 
     QList<QPushButton *> allButtons = this->findChildren<QPushButton *>();
     for (QPushButton *btn : allButtons) {
         btn->setFocusPolicy(Qt::NoFocus);
     }
 
-    RegisterHotKey((HWND)this->winId(), 100, 0x4000, VK_F9);
 
-    ui->inputType_combo->setFocusPolicy(Qt::NoFocus);
+    // ==========================================
+    // 新增：特殊按键绑定 (Esc, Ctrl, Arrows 等)
+    // ==========================================
+    // 遍历并绑定信号
+    for (const auto &keyDef : specialKeys) {
+        QPushButton *btn = this->findChild<QPushButton *>(keyDef.name);
+        if (btn) {
+            // 绑定按下事件
+            connect(btn, &QPushButton::pressed, this, [this, keyDef]() {
+                int state = INTERCEPTION_KEY_DOWN;
+                if (keyDef.isExtended) {
+                    state |= INTERCEPTION_KEY_E0; // 加上 E0 标志 (0x02)
+                }
+                sendInterceptionStroke(keyDef.scanCode, state);
+            });
 
-    QList<QComboBox *> allBoxes = this->findChildren<QComboBox *>();
-    for (QComboBox *box : allBoxes) {
-        box->setFocusPolicy(Qt::NoFocus);
+            // 绑定松开事件
+            connect(btn, &QPushButton::released, this, [this, keyDef]() {
+                int state = INTERCEPTION_KEY_UP;
+                if (keyDef.isExtended) {
+                    state |= INTERCEPTION_KEY_E0; // 加上 E0 标志
+                }
+                sendInterceptionStroke(keyDef.scanCode, state);
+            });
+
+            // 设置不获取焦点，防止点击按钮后键盘焦点停留在按钮上
+            btn->setFocusPolicy(Qt::NoFocus);
+        } else {
+            qDebug() << "Warning: Button not found:" << keyDef.name;
+        }
     }
+
+    this->setFocusPolicy(Qt::StrongFocus);
+    this->setFocus();
+
+    keymonitor = new KeyMonitorThread();
+    keymonitor->start();
 }
 
 KeySimulator::~KeySimulator()
 {
-    cleanupDirectInput();
+    // 退出时清理线程
+    if (m_inputThread) {
+        m_inputThread->stop();
+        m_inputThread->wait(); // 等待线程安全结束，防止崩溃
+        delete m_inputThread;
+    }
+
+    delete keymonitor;
+
     cleanupInterception();
     delete ui;
 }
 
-// --- 模式切换核心逻辑 ---
-void KeySimulator::on_inputType_combo_currentIndexChanged(int index)
-{
-    qDebug() << "Switching Input Mode to Index:" << index;
 
-    // 1. 先清理所有旧资源，防止冲突或内存泄漏
-    cleanupDirectInput();
-    cleanupInterception();
-
-    // 2. 根据新索引初始化新资源
-    switch (index) {
-    case 0: // Windows API
-        // 不需要特殊初始化
-        break;
-    case 1: // DirectInput
-        if (!initDirectInput()) {
-            qDebug() << "DirectInput Initialization Failed!";
-        } else {
-            qDebug() << "DirectInput Initialized.";
-        }
-        break;
-    case 2: // Interception
-        initInterception();
-        qDebug() << "Interception Initialized.";
-        break;
-    }
-}
-
-// --- 统一按键按下入口 ---
 void KeySimulator::simulateKeyDown(int scanCode)
 {
-    int mode = ui->inputType_combo->currentIndex();
-
-    if (mode == 2) {
-        // Interception 模式
-        sendInterceptionStroke(scanCode, INTERCEPTION_KEY_DOWN);
-    }
-    else if (mode == 1) {
-        // DirectInput 模式
-        // 说明：DirectInput 游戏通常读取扫描码。
-        // 虽然我们初始化了 DI 设备(用于读取)，但模拟输入还是要靠 SendInput 发送扫描码。
-        sendWinAPIScanCode(scanCode, true);
-    }
-    else {
-        // Windows API 模式 (默认)
-        // 这里暂时不做，或者可以写发送 Virtual Key 的逻辑
-        qDebug() << "Windows API mode not implemented yet for code:" << scanCode;
-    }
+    sendInterceptionStroke(scanCode, INTERCEPTION_KEY_DOWN);
 }
 
-// --- 统一按键抬起入口 ---
 void KeySimulator::simulateKeyUp(int scanCode)
 {
-    int mode = ui->inputType_combo->currentIndex();
-
-    if (mode == 2) {
-        sendInterceptionStroke(scanCode, INTERCEPTION_KEY_UP);
-    }
-    else if (mode == 1) {
-        sendWinAPIScanCode(scanCode, false);
-    }
-    // Windows API 模式忽略
-}
-
-bool KeySimulator::nativeEvent(const QByteArray &eventType, void *message, long *result)
-{
-    MSG* msg = static_cast<MSG*>(message);
-    if (msg->message == WM_HOTKEY) {
-        if (msg->wParam == 100) { // ID 100 是我们在上面注册的 F9
-            qDebug() << "F9 Pressed - Simulating W via Interception";
-            // 执行模拟逻辑
-            simulateKeyDown(0x11); // W Down
-
-            QTimer::singleShot(500, this, [this](){
-                simulateKeyUp(0x11);
-            }); // 0.5秒后 W Up
-            return true;
-        }
-    }
-    return QWidget::nativeEvent(eventType, message, result);
+    sendInterceptionStroke(scanCode, INTERCEPTION_KEY_UP);
 }
 
 // --- Interception 实现 ---
@@ -183,7 +168,19 @@ void KeySimulator::initInterception()
 {
     if (!context) {
         context = interception_create_context();
-        device = 1; // 简单设定为1，建议结合之前的循环发送策略
+    }
+    // 2. 清空旧数据
+    m_mouseDeviceIds.clear();
+    // 3. 遍历所有可能的设备 ID (INTERCEPTION_MAX_DEVICE 通常是 20)
+    for (int i = 1; i < INTERCEPTION_MAX_DEVICE; ++i)
+    {
+        if (interception_is_mouse(i))
+        {
+            m_mouseDeviceIds.append(i);
+        }
+        else if (interception_is_keyboard(i)) {
+            m_keyboardDeviceIds.append(i);
+        }
     }
 }
 
@@ -204,61 +201,62 @@ void KeySimulator::sendInterceptionStroke(int scanCode, int state)
     stroke.state = (unsigned short)state;
     stroke.information = 0;
 
-    // 群发策略：确保命中键盘设备
-    for (int i = 1; i <= 10; ++i) {
-        interception_send(context, i, (InterceptionStroke *)&stroke, 1);
-    }
+    interception_send(context, m_keyboardDeviceIds[0], (InterceptionStroke *)&stroke, 1);
 }
 
-// --- DirectInput 实现 ---
-bool KeySimulator::initDirectInput()
+void KeySimulator::simulate_mouse_move_rel(int dx, int dy)
 {
-    HINSTANCE hInstance = GetModuleHandle(nullptr);
-    if (FAILED(DirectInput8Create(hInstance, DIRECTINPUT_VERSION, IID_IDirectInput8, (void**)&pDI, nullptr))) {
-        return false;
-    }
-    if (FAILED(pDI->CreateDevice(GUID_SysKeyboard, &pKeyboard, nullptr))) {
-        pDI->Release(); pDI = nullptr;
-        return false;
-    }
-    if (FAILED(pKeyboard->SetDataFormat(&c_dfDIKeyboard))) {
-        cleanupDirectInput();
-        return false;
-    }
-    // 注意：设置协作级别
-    if (FAILED(pKeyboard->SetCooperativeLevel((HWND)this->winId(), DISCL_FOREGROUND | DISCL_NONEXCLUSIVE))) {
-        cleanupDirectInput();
-        return false;
-    }
-    pKeyboard->Acquire();
-    return true;
+    InterceptionMouseStroke mstroke;
+    memset(&mstroke, 0, sizeof(mstroke));
+    // INTERCEPTION_MOUSE_MOVE_RELATIVE 通常是 0x000
+    // 也就是默认就是相对移动
+    mstroke.flags = INTERCEPTION_MOUSE_MOVE_RELATIVE;
+    mstroke.x = dx; // 正数向右，负数向左
+    mstroke.y = dy; // 正数向下，负数向上
+
+    interception_send(context, m_mouseDeviceIds[0], (InterceptionStroke *)&mstroke, 1);
 }
 
-void KeySimulator::cleanupDirectInput()
+void KeySimulator::simulate_left_mouse_click()
 {
-    if (pKeyboard) {
-        pKeyboard->Unacquire();
-        pKeyboard->Release();
-        pKeyboard = nullptr;
-    }
-    if (pDI) {
-        pDI->Release();
-        pDI = nullptr;
-    }
+    InterceptionMouseStroke mstroke;
+    memset(&mstroke, 0, sizeof(mstroke));
+    // 1. 按下左键
+    mstroke.state = INTERCEPTION_MOUSE_LEFT_BUTTON_DOWN;
+
+
+    interception_send(context, m_mouseDeviceIds[0], (InterceptionStroke *)&mstroke, 1);
+
+
+    QThread::msleep(10);
+    // 2. 抬起左键
+    mstroke.state = INTERCEPTION_MOUSE_LEFT_BUTTON_UP;
+
+
+
+    interception_send(context, m_mouseDeviceIds[0], (InterceptionStroke *)&mstroke, 1);
+
 }
 
-// --- 传统的 SendInput (用于 DirectInput 兼容模式) ---
-void KeySimulator::sendWinAPIScanCode(int scanCode, bool isKeyDown)
+void KeySimulator::simulate_right_mouse_click()
 {
-    INPUT input = {};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wScan = (WORD)scanCode;
-    // 关键点：设置 KEYEVENTF_SCANCODE 标志，这会让 DirectInput 游戏识别到物理扫描码
-    input.ki.dwFlags = KEYEVENTF_SCANCODE;
+    InterceptionMouseStroke mstroke;
+    memset(&mstroke, 0, sizeof(mstroke));
+    // 1. 按下左键
+    mstroke.state = INTERCEPTION_MOUSE_RIGHT_BUTTON_DOWN;
 
-    if (!isKeyDown) {
-        input.ki.dwFlags |= KEYEVENTF_KEYUP;
-    }
 
-    SendInput(1, &input, sizeof(INPUT));
+    interception_send(context, m_mouseDeviceIds[0], (InterceptionStroke *)&mstroke, 1);
+
+
+    QThread::msleep(10);
+    // 2. 抬起左键
+    mstroke.state = INTERCEPTION_MOUSE_RIGHT_BUTTON_UP;
+
+
+
+    interception_send(context, m_mouseDeviceIds[0], (InterceptionStroke *)&mstroke, 1);
+
 }
+
+
